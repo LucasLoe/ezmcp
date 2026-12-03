@@ -1,0 +1,16 @@
+<main>
+  <p class="product">{{appName}} &middot; MCP</p>
+  <h1>{{title}}</h1>
+  <p>{{permissionsSummary}}</p>
+  <dl>
+    <div>
+      <dt>Client</dt>
+      <dd><strong>{{clientName}}</strong> <small>(name supplied by the client)</small></dd>
+    </div>
+    <div>
+      <dt>Redirect destination</dt>
+      <dd>{{redirectUri}}</dd>
+    </div>
+  </dl>
+  {{> consentForm}}
+</main>
