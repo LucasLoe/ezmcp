@@ -1,107 +1,213 @@
-# Consumer App MCP — minimal Keycloak OAuth proxy
+# ezmcp
 
-Exactly **one tool**, `whoami`, returning the authenticated user's subject and email.
-Express + TypeScript, MCP Streamable HTTP, and the **original Keycloak access and refresh tokens**.
-No locally issued JWTs, replacement refresh tokens, Portal integration, or Keycloak configuration changes.
+Framework-independent Keycloak OAuth 2.1 proxy for **MCP v2** (`@modelcontextprotocol/server` v2.4, 2026-07-28 stateless protocol + legacy fallback).
 
-All direct dependencies were checked against the npm registry's `latest` tag when this example was created.
-Versions are pinned in `package.json`; `package-lock.json` locks the complete dependency tree.
+`ezmcp` provides a standard `Request → Response` handler for the full OAuth flow and the protected MCP endpoint. Your app supplies a confidential Keycloak client, registers its MCP tools, and mounts the handler.
 
-## Run
+- **MCP v2 native**: Uses `@modelcontextprotocol/server` to serve stateless `2026-07-28` calls with legacy 2025 fallback (`legacy: "reject"` enforces v2).
+- **2-step OAuth proxy**: Inbound MCP client registration + PKCE + consent, outbound OIDC + separate PKCE + confidential-client auth to Keycloak.
+- **Pass-through Keycloak credentials**: Forwards the original Keycloak access and refresh tokens to the MCP client and exposes the verified token (`ctx.http?.authInfo?.token`) and claims (`ctx.http?.authInfo?.extra`) inside MCP tool handlers.
+- **Pluggable async `EzMcpKvStore`**: Bounded `MemoryKvStore` by default, or drop in Redis/Valkey/SQL for multi-instance deployments and persistent client registrations.
+- **Configurable OAuth**: Scopes, optional JWT `audience` / `azp` / `email_verified` checks, `extractIdentity`, Keycloak client authentication, static or dynamic MCP client registration, TTLs, and an MCP origin allowlist.
+- **Safe custom consent UI**: Escaped Mustache templates with AST validation, CSRF double-submit cookies, `X-Frame-Options: DENY`, CSP, and clickable continuation pages for IDE custom URI schemes (`vscode:`, `cursor:`, `windsurf:`, etc.).
 
 Requires Node.js **22.13+**.
 
+---
+
+## Install
+
 ```sh
-npm ci
-cp .env.example .env
-# Edit .env with your existing Keycloak connection details.
-npm run dev
+npm install ezmcp zod
 ```
 
-Connect your MCP client to **`http://localhost:3000/mcp`** (or `<MCP_PUBLIC_URL>/mcp`).
-Start the client's OAuth login, approve the consent page, then call `whoami`.
+---
 
-```json
-{
-  "subject": "your-keycloak-user-id",
-  "email": "you@example.com"
+## Quickstart
+
+```ts
+import { createEzMcp, loadEnvConfig } from "ezmcp";
+import { z } from "zod";
+
+const env = loadEnvConfig();
+
+const ezmcp = await createEzMcp({
+  ...env,
+  appName: env.appName ?? "My App",
+  server: { name: "my-mcp-server", version: "0.1.0" },
+  setupServer(server) {
+    server.registerTool(
+      "whoami",
+      {
+        description: "Returns the authenticated user's subject and email.",
+        outputSchema: z.object({ subject: z.string(), email: z.string() }),
+      },
+      async (ctx) => {
+        const authInfo = ctx.http?.authInfo;
+        const identity = {
+          subject: z.string().parse(authInfo?.extra?.subject),
+          email: z.string().parse(authInfo?.extra?.email),
+        };
+        // authInfo.token holds the verified Keycloak access token for downstream calls.
+        return {
+          content: [{ type: "text", text: JSON.stringify(identity) }],
+          structuredContent: identity,
+        };
+      },
+    );
+  },
+});
+
+// Pass ezmcp.fetch to your host. Call ezmcp.close() on shutdown.
+```
+
+Mount `ezmcp.fetch` for the configured MCP path and the OAuth routes at the same public origin: `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/<mcp-path>`, `/authorize`, `/consent`, `/callback`, `/token`, and, when enabled, `/register` and `/_mcp-ui/styles.css`. Pass through the request body and stream the returned response, preserving separate `Set-Cookie` headers.
+
+Note that `setupServer(server, ctx)` also receives MCP v2's `McpRequestContext` (`ctx.era`, `ctx.authInfo`, `ctx.requestInfo`) so you can dynamically register or scope tools per caller.
+
+See the runnable [Node.js example](examples/consumer-app/) for hosting. Apply per-client rate limits for `/authorize`, `/token`, and `/register` at your host or reverse proxy.
+
+---
+
+## Using an External KV Store (e.g. Redis)
+
+By default, `ezmcp` uses a bounded in-memory store (`MemoryKvStore`, max 10,000 entries). For multi-replica deployments or persistence across restarts, pass any implementation of `EzMcpKvStore`:
+
+```ts
+export interface EzMcpKvStore {
+  get(key: string): Promise<string | undefined> | string | undefined;
+  set(key: string, value: string, ttlMs?: number): Promise<void> | void;
+  delete(key: string): Promise<void> | void;
+  take(key: string): Promise<string | undefined> | string | undefined;
 }
 ```
 
-For compiled execution:
+Implementing `take` atomically (for example Redis `GETDEL`) prevents concurrent redemption of single-use consent tokens, callback states, and authorization codes across instances.
 
-```sh
-npm run build
-npm start
+### Example `ioredis` adapter
+
+```ts
+import Redis from "ioredis";
+import { createEzMcp, type EzMcpKvStore } from "ezmcp";
+
+const redis = new Redis(process.env.REDIS_URL!);
+
+const redisStore: EzMcpKvStore = {
+  async get(key) {
+    return (await redis.get(key)) ?? undefined;
+  },
+  async set(key, value, ttlMs) {
+    if (ttlMs !== undefined) {
+      await redis.set(key, value, "PX", Math.ceil(ttlMs));
+    } else {
+      await redis.set(key, value);
+    }
+  },
+  async delete(key) {
+    await redis.del(key);
+  },
+  async take(key) {
+    return (await redis.getdel(key)) ?? undefined;
+  },
+};
+
+const ezmcp = await createEzMcp({
+  // ...
+  store: redisStore,
+  storeKeyPrefix: "ezmcp:prod:",
+});
 ```
 
-### Environment
+---
 
-| Variable | Meaning |
-| --- | --- |
-| `PORT` | Internal listening port; defaults to `3000` |
-| `MCP_PUBLIC_URL` | Externally reachable service origin, without a path |
-| `MCP_APP_NAME` | Optional display name for the browser pages and protected resource metadata |
-| `MCP_UI_DIR` | Optional directory containing local browser page overrides |
-| `KEYCLOAK_ISSUER` | Existing HTTPS realm issuer, e.g. `https://sso.example.com/realms/consumer` |
-| `KEYCLOAK_CLIENT_ID` | Existing confidential client ID |
-| `KEYCLOAK_CLIENT_SECRET` | Its secret |
+## Configuration Reference
 
-Keycloak is treated as fixed. The existing client must already support the authorization-code flow,
-client-secret authentication, and the callback **`<MCP_PUBLIC_URL>/callback`**.
-Access tokens must already include `sub`, `exp`, `azp`, `typ: "Bearer"`, `email`, and `email_verified: true`.
-The service requests the standard `openid profile email` scopes, not custom scopes.
-Refresh availability and lifetimes are whatever the existing Keycloak setup provides.
-If those existing capabilities are absent, the wrapper cannot enable them using the client secret.
+`createEzMcp(options)` accepts `EzMcpOptions` and resolves to `{ fetch, close }`. It replaces `createEzMcpApp()` and `startEzMcp()`; the caller owns the listener, proxy settings, and health routes. Call `close()` to tear down active MCP v2 streams.
 
-Use HTTPS outside loopback development. Behind TLS termination, set `MCP_PUBLIC_URL` to the
-external HTTPS origin; the service derives secure cookie settings from that configured URL.
+### Core options
 
-### Customize the consent pages
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `publicUrl` | `string \| URL` | — | Externally reachable origin (no path/query/hash). Must be HTTPS outside loopback (`localhost`, `127.0.0.1`). |
+| `mcpPath` | `string` | `"/mcp"` | Route path for the MCP endpoint. |
+| `appName` | `string` | `"MCP Server"` | Display name in protected-resource metadata and consent pages. |
+| `server` | `{ name: string; version: string }` | — | MCP server implementation identity. |
+| `setupServer` | `(server: McpServer, ctx: McpRequestContext) => void \| Promise<void>` | — | Registers tools, resources, and prompts on each request's fresh `McpServer`. |
+| `mcp` | `EzMcpProtocolOptions` | `{}` | Pass `serverOptions` to `new McpServer` and `handlerOptions` to the SDK's `createMcpHandler` (e.g. `legacy`, `responseMode`, or `maxRequestBodySize` in bytes, default `1048576`). |
+| `keycloak` | `KeycloakConfig \| Keycloak` | — | Keycloak settings or a custom/mocked `Keycloak` instance. |
+| `store` | `EzMcpKvStore` | `MemoryKvStore` | Backing KV store for dynamic clients, handshakes, codes, and refresh-token ownership. |
+| `storeKeyPrefix` | `string` | `"ezmcp:"` | Key prefix used inside `store`. |
+| `now` | `() => number` | `Date.now` | Clock function (mainly for testing). |
 
-The app serves plain HTML by default. To use the black-and-white card design in
-[`branding/`](branding/), set `MCP_UI_DIR=./branding` in `.env` and restart the server.
-You can edit those files or point `MCP_UI_DIR` at another directory. Paths are relative
-to the server's working directory. Each missing file falls back to the built-in behavior.
+### `keycloak` (`KeycloakConfig`)
 
-| File | Controls | Template variables |
-| --- | --- | --- |
-| `consent.mustache` | The consent page body | `appName`, `title`, `clientName`, `redirectUri`, `permissionsSummary`, `allowLabel`, `denyLabel` |
-| `continue.mustache` | The page body after Allow or Deny | `appName`, `title`, `message`, `allowed` (boolean), `automatic` (boolean), `continueLabel` |
-| `styles.css` | Adds styling to both pages | — |
-| `labels.json` | Overrides built-in button and link labels | — |
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `issuer` | `string \| URL` | — | HTTPS Keycloak realm issuer URL (e.g. `https://sso.example.com/realms/consumer`). |
+| `clientId` | `string` | — | Confidential Keycloak client ID. |
+| `clientSecret` | `string` | — | Confidential Keycloak client secret. |
+| `clientAuthMethod` | `"client_secret_basic" \| "client_secret_post"` | `"client_secret_basic"` | Token endpoint client authentication method. |
+| `audience` | `string \| string[]` | `undefined` | Optional expected JWT `aud` claim(s). |
+| `expectedAzp` | `string \| false` | `clientId` | Required `azp` claim value, or `false` to disable the `azp` check. |
+| `requireVerifiedEmail` | `boolean` | `true` | Require `email` and `email_verified === true` claims on access tokens. |
+| `algorithms` | `JWSAlgorithm[]` | Asymmetric RSA/PSS/EC/EdDSA allowlist | Allowed JWT signing algorithms. |
+| `extractIdentity` | `(payload: JWTPayload) => Record<string, unknown>` | `{ subject: sub, email }` | Maps verified JWT claims into `ctx.http?.authInfo?.extra`. Throw an `OAuthError` (`InvalidToken` / `InsufficientScope` / `ServerError`) or any `Error` to reject invalid claims. |
 
-See the actual templates in [`branding/consent.mustache`](branding/consent.mustache)
-and [`branding/continue.mustache`](branding/continue.mustache).
+### `oauth` (`EzMcpOAuthOptions`)
 
-Place the required partial (`consentForm` or `continueLink`) exactly once outside Mustache
-sections. The built-in controls expose `.actions`, `.button`, and `.primary` classes for styling.
-To customize their labels, set any of these keys in `branding/labels.json`:
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `scopes` | `string[]` | `["openid", "profile", "email"]` | Allowed OIDC scopes advertised and accepted by `/authorize` (must include `"openid"`). |
+| `defaultScopes` | `string[]` | same as `scopes` | Scopes requested when the MCP client omits `scope` (must include `"openid"`). |
+| `allowedRedirectSchemes` | `string[]` | `["vscode:", "vscode-insiders:", "cursor:", "windsurf:"]` | Allowed custom URI schemes for client `redirect_uris` (HTTPS and loopback HTTP are always allowed). |
+| `allowDynamicClientRegistration` | `boolean` | `true` | Enable `POST /register`. Set to `false` to use only `staticClients`. |
+| `staticClients` | `OAuthClientInformationFull[]` | `[]` | Pre-registered OAuth clients (checked before `store`). |
+| `maxClientNameLength` | `number` | `120` | Maximum `client_name` length accepted during dynamic registration. |
+| `clientTtlMs` | `number \| null` | 30 days | TTL for dynamically registered clients (`null` for no expiration). |
+| `handshakeTtlMs` | `number` | 5 minutes | TTL for consent and upstream callback state. |
+| `codeTtlMs` | `number` | 2 minutes | TTL for one-time MCP authorization codes. |
 
-```json
-{
-  "allowLabel": "Connect",
-  "denyLabel": "Cancel",
-  "continueLabel": "Continue"
-}
-```
+### `ui` (`EzMcpUiOptions`)
 
-If you already have `.hbs` files, convert them to Mustache syntax and rename them to
-`.mustache`. The old filenames are still recognized as a fallback, but Handlebars syntax
-is no longer supported. Replace `{{#if allowed}}…{{/if}}` with `{{#allowed}}…{{/allowed}}`
-and `{{#unless automatic}}…{{/unless}}` with `{{^automatic}}…{{/automatic}}`.
-Move any partial label arguments into `labels.json`.
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `directory` | `string` | `undefined` | Optional directory with `consent.mustache`, `continue.mustache`, `styles.css`, and `labels.json`. |
+| `permissionsSummary` | `string` | Built-in summary | Custom summary paragraph shown on the consent page. |
 
-These files are trusted deployment configuration. Use `{{variables}}` for escaped text in
-the page body. The app supplies the HTML shell, consent form and CSRF fields, continuation
-link destination, and security headers. HTTP(S) destinations open automatically; IDE schemes
-such as `vscode:` use the continuation link. Custom CSS is served locally; the pages do not
-allow scripts or external assets.
+Custom templates in `ui.directory` use escaped Mustache variables (`{{var}}`) and sections (`{{#var}}` / `{{^var}}`) validated against an AST allowlist:
+- `consent.mustache`: must include `{{> consentForm}}` once at top level; allowed variables: `appName`, `title`, `permissionsSummary`, `clientName`, `redirectUri`, `allowLabel`, `denyLabel`.
+- `continue.mustache`: must include `{{> continueLink}}` once at top level; allowed variables: `appName`, `title`, `message`, `allowed`, `automatic`, `continueLabel`.
+- `labels.json`: optional JSON object with non-empty strings for `allowLabel`, `denyLabel`, and/or `continueLabel`.
+- `styles.css`: served at `/_mcp-ui/styles.css` and linked when present.
 
-## OAuth flow
+### `http` (`EzMcpHttpOptions`)
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `allowedOrigins` | `string[]` | `[publicUrl.origin]` | Allowed `Origin` headers for `/mcp` requests (requests with no `Origin` header are permitted). |
+
+---
+
+## `loadEnvConfig` Environment Variables
+
+| Variable | Required | Default | Maps to |
+| --- | --- | --- | --- |
+| `MCP_PUBLIC_URL` | No | `http://localhost:3000` | `publicUrl` |
+| `MCP_PATH` | No | `/mcp` | `mcpPath` |
+| `MCP_APP_NAME` | No | — | `appName` |
+| `MCP_UI_DIR` | No | — | `ui.directory` |
+| `KEYCLOAK_ISSUER` | Yes | — | `keycloak.issuer` |
+| `KEYCLOAK_CLIENT_ID` | Yes | — | `keycloak.clientId` |
+| `KEYCLOAK_CLIENT_SECRET` | Yes | — | `keycloak.clientSecret` |
+| `KEYCLOAK_SCOPES` | No | — | `oauth.scopes` (whitespace-separated) |
+| `KEYCLOAK_AUDIENCE` | No | — | `keycloak.audience` (comma-separated) |
+
+---
+
+## OAuth Flow
 
 ```text
-MCP client                    This service                         Keycloak
+MCP client                    ezmcp server                         Keycloak
     |-- discover / register ------>|                                  |
     |-- /authorize + PKCE -------->|                                  |
     |                         show consent                            |
@@ -115,76 +221,24 @@ MCP client                    This service                         Keycloak
     |-- /token + MCP verifier ---->|                                  |
     |<-- Keycloak access/refresh ---|                                  |
     |-- /mcp + bearer token ------>| local JWT verification            |
-    |<-- whoami result ------------|                                  |
+    |<-- MCP v2 tool result -------| (2026-07-28 or 2025 fallback)    |
     |-- /token + refresh token --->|-- upstream refresh + secret ----->|
     |<-- Keycloak tokens ----------|<---------------------------------|
 ```
 
-The SDK validates inbound PKCE. `openid-client` handles the separate outbound PKCE exchange,
-OIDC state/nonce validation, and confidential-client authentication.
-This does **not** cause two Microsoft logins; Keycloak uses its existing SSO behavior.
+## Security & Architecture Notes
 
-MCP-client registration happens **only in this service**, never in Keycloak.
-The MCP client stores the actual Keycloak credentials and refreshes through this service.
-Only refresh-token fingerprints and their MCP-client ownership are retained after code exchange.
-If Keycloak rotates a refresh token, its ownership record is replaced.
+- **Pass-through token model**: `ezmcp` forwards the original Keycloak `access_token` and `refresh_token` to the MCP client. If your Keycloak tokens include a service-specific `aud`, configure `keycloak.audience` to enforce audience validation.
+- **Confused-deputy defense**: Every interactive authorization displays a CSRF-protected, non-frameable (`X-Frame-Options: DENY`, `frame-ancestors 'none'`) consent screen showing the client name and redirect destination before creating a separate single-use, browser-bound upstream transaction.
+- **Redirect handling**: Non-HTTP(S) IDE redirects (`vscode:`, `cursor:`, `windsurf:`, etc.) render a continuation HTML page with a clickable button instead of issuing a raw `302` redirect.
 
-### Routes
+---
 
-| Route | Responsibility |
-| --- | --- |
-| `/.well-known/oauth-protected-resource/mcp` | MCP resource discovery |
-| `/.well-known/oauth-authorization-server` | Wrapper OAuth discovery |
-| `POST /register` | Register an MCP client locally |
-| `GET /authorize` | Validate OAuth request and show consent |
-| `POST /consent` | Approve/deny; only approval creates upstream callback state |
-| `GET /callback` | Exchange Keycloak code; create a one-time MCP code |
-| `POST /token` | Exchange MCP code or refresh actual Keycloak tokens |
-| `POST /mcp` | Authenticated, stateless MCP requests |
-
-Consent HTML is escaped, CSRF-protected, and cannot be framed. Separate single-use,
-browser-bound callback state is created only after approval. Production cookies use
-`__Host-`, `Secure`, `HttpOnly`, and `SameSite=Lax`; loopback HTTP uses development cookies.
-Redirects allow HTTPS, loopback HTTP, and explicit IDE schemes (`vscode`, `vscode-insiders`,
-`cursor`, `windsurf`). Authorization redirects must match registered URIs; the SDK permits
-different loopback ports for native clients.
-
-## Code layout
-
-```text
-src/
-  index.ts          Start service and discover Keycloak
-  config.ts         Environment configuration
-  app.ts            Express routes and bearer middleware
-  mcp.ts            Stateless transport and the single whoami tool
-  auth/
-    provider.ts     SDK OAuthServerProvider, consent/callback handoff, grants
-    keycloak.ts     openid-client calls and jose JWT verification
-    consent.ts      HTML and browser-cookie helpers
-    store.ts        Small expiring in-memory map
-```
-
-The SDK supplies the verified token to tool handlers as **`authInfo.token`** and the identity
-as **`authInfo.extra`**. `whoami` never returns credentials. This is the point where a future
-Consumer App tool would obtain a Portal Token and call internal services; no application
-authorization is simulated in this example.
-
-## Deliberate boundaries
-
-- All state is in memory. Restarting clears registrations, pending handshakes, and refresh ownership.
-  Consent/callback records expire after five minutes; MCP codes expire after two minutes.
-- `/mcp` has no sessions or user-state lookup. `jose` caches Keycloak JWKS; a cold cache or
-  signing-key rotation can require a network fetch, unlike normal warm verification.
-- JWT checks cover signature, issuer, expiration, `azp`, access-token type, and verified email.
-  No audience is invented or configured. **`azp` is not audience validation**; this example does
-  not claim full MCP audience-binding compliance without examining the existing Keycloak `aud`.
-- The demo accepts native/server-side MCP clients. Cross-origin browser access to `/mcp` is
-  deliberately blocked; no broad browser CORS policy is added.
-- No Keycloak lifespan changes, offline-token requests, or revocation endpoint are added.
-
-## Verify
+## Development & Tests
 
 ```sh
+npm install
 npm run typecheck
 npm run build
+npm test
 ```

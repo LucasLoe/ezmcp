@@ -1,28 +1,42 @@
 {
   "name": "ezmcp",
   "version": "0.1.0",
-  "private": true,
+  "description": "Production-ready Keycloak OAuth 2.1 proxy for stateless MCP v2 (2026-07-28 + legacy) HTTP servers",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
   "scripts": {
-    "dev": "node --env-file-if-exists=.env --import tsx --watch src/index.ts",
     "build": "tsc",
-    "start": "node --env-file-if-exists=.env dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "prepublishOnly": "npm run clean && npm run build && npm test"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
-    "cookie": "2.0.2",
-    "express": "5.3.0",
-    "jose": "6.2.18",
-    "mustache": "4.2.0",
-    "openid-client": "6.9.1",
-    "zod": "4.6.7"
+    "@modelcontextprotocol/core": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "cookie": "^2.0.2",
+    "jose": "^6.2.18",
+    "mustache": "^4.2.0",
+    "openid-client": "^6.9.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/express": "5.0.6",
     "@types/mustache": "4.2.6",
     "@types/node": "26.6.11",
     "tsx": "4.23.15",
